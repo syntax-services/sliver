@@ -1,0 +1,1 @@
+{ "cleanUrls": true, "functions": { "api/[...path].js": { "maxDuration": 60 } } }

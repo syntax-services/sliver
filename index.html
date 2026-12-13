@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sliver — grab only what you need from big videos</title>
+<meta name="description" content="Free tool for clippers on small phones. Get the full timestamped transcript of a long video, ask any AI for the best parts, then download only that small segment.">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <div class="logo">◐ Sliver</div>
+  <button id="authBtn" class="ghost">Sign in</button>
+</header>
+
+<main>
+  <section class="hero">
+    <h1>Big video?<br>Grab only what you need.</h1>
+    <p>Sliver does not cut clips. It helps you find the good part first,
+       then download only that small piece, so a 2GB movie never eats
+       your storage. Free for the group.</p>
+    <p class="steps">
+      <b>1. Transcript scan</b> — get every word with timestamps, send it
+      to any AI and ask for the best parts.<br>
+      <b>2. Download scan</b> — type the start and end time, download only
+      that segment, cut it properly in CapCut.
+    </p>
+    <form id="scanForm">
+      <input id="url" type="url" inputmode="url" autocomplete="off"
+             placeholder="Paste YouTube / video / music link…" required>
+      <button type="submit" id="scanBtn">Scan link</button>
+    </form>
+    <p id="scanMsg" class="msg"></p>
+  </section>
+
+  <section id="result" class="card hidden">
+    <div class="media-head">
+      <img id="thumb" alt="">
+      <div>
+        <h2 id="title"></h2>
+        <p id="meta" class="muted"></p>
+      </div>
+    </div>
+
+    <h3 class="step-h">Step 1 — Transcript scan</h3>
+    <p class="muted">We listen to the whole video and write out every word
+       with its timestamp. Copy it, or download it as PDF or document, and
+       send it to any AI: "suggest the best clips, with start and end times."</p>
+    <button id="transcriptBtn" class="big">Get transcript</button>
+    <div id="transcriptOut"></div>
+
+    <h3 class="step-h">Step 2 — Download scan</h3>
+    <p class="muted">Type the start and end time your AI advised, like
+       <b>12:30</b> to <b>13:05</b>. Tip: extend a little before and after,
+       5 to 10 seconds each side, so you get the full moment and can trim
+       cleanly in CapCut. Only that segment downloads, a few MB.</p>
+    <label class="lbl">Quality (smaller = less data)</label>
+    <div id="qualities" class="chips"></div>
+    <div class="range-row">
+      <div>
+        <label class="lbl" for="rangeStart">Start time</label>
+        <input id="rangeStart" inputmode="numeric" placeholder="12:30" autocomplete="off">
+      </div>
+      <div>
+        <label class="lbl" for="rangeEnd">End time</label>
+        <input id="rangeEnd" inputmode="numeric" placeholder="13:05" autocomplete="off">
+      </div>
+    </div>
+    <p id="rangeMsg" class="msg"></p>
+    <div class="row">
+      <button id="addRangeBtn" class="ghost">+ Add another range</button>
+    </div>
+    <div id="rangeList"></div>
+    <button id="segmentBtn" class="big">Download segment</button>
+
+    <label class="lbl">More free tools</label>
+    <div class="tools">
+      <button data-tool="audio">🎵 Audio only (MP3)</button>
+      <button data-tool="silence">🔇 Find dead space</button>
+      <button data-tool="frame">🖼 Grab a frame</button>
+    </div>
+    <div id="toolOut"></div>
+  </section>
+
+  <section class="card">
+    <div class="row between">
+      <h2>Your queue</h2>
+      <button id="refreshBtn" class="ghost small">Refresh</button>
+    </div>
+    <p class="muted">Your transcripts and segments wait here for 6 hours,
+       even if you close the app. Each file deletes itself after you
+       download it, we keep nothing.</p>
+    <div id="queue"><p class="muted">Nothing yet. Scan a link above.</p></div>
+  </section>
+
+  <footer>Sliver is free. Files auto-delete after download or 6 hours.
+          Only download content you have the right to use.</footer>
+</main>
+
+<div id="authModal" class="modal hidden">
+  <div class="sheet">
+    <h2>Sign in</h2>
+    <p class="muted">So your queue follows you between phones.</p>
+    <button id="googleBtn" type="button">Sign in with Google</button>
+    <p class="or">— or use email —</p>
+    <form id="authForm">
+      <input id="email" type="email" placeholder="Your email" required>
+      <button class="big" type="submit">Email me a sign-in link</button>
+    </form>
+    <p id="authMsg" class="msg"></p>
+    <button id="authClose" class="ghost">Close</button>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="/app.js"></script>
+</body>
+</html>

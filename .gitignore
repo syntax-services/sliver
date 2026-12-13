@@ -1,0 +1,6 @@
+.venv/
+worker/data/
+__pycache__/
+.env
+.vercel
+node_modules/

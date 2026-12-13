@@ -1,0 +1,13 @@
+[Unit]
+Description=Sliver worker
+After=network.target
+[Service]
+WorkingDirectory=/opt/sliver/worker
+Environment=WORKER_KEY=change-me-long-random
+Environment=SLIVER_DATA=/opt/sliver/data
+Environment=SLIVER_TTL=21600
+Environment=WHISPER_MODEL=tiny
+ExecStart=/opt/sliver/.venv/bin/python worker.py
+Restart=always
+[Install]
+WantedBy=multi-user.target

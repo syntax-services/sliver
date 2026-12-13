@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+yt-dlp
+faster-whisper
+huggingface_hub>=0.23,<1.0
+av==14.2.0
