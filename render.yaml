@@ -1,0 +1,19 @@
+# Render free web service for the Sliver worker.
+# Deploy: render.com -> New -> Blueprint -> connect syntax-services/sliver.
+# Free tier: spins down after ~15 min idle, first scan wakes it (~1 min).
+# No card required for the free web service tier.
+services:
+  - type: web
+    name: sliver-worker
+    runtime: docker
+    plan: free
+    dockerfilePath: ./worker/Dockerfile
+    dockerContext: ./worker
+    healthCheckPath: /health
+    envVars:
+      - key: WORKER_KEY
+        generateValue: true
+      - key: WHISPER_MODEL
+        value: tiny
+      - key: SLIVER_DATA
+        value: /tmp/sliver-data
