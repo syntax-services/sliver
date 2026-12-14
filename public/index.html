@@ -27,10 +27,21 @@
     </p>
     <form id="scanForm">
       <input id="url" type="url" inputmode="url" autocomplete="off"
-             placeholder="Paste YouTube / video / music link…" required>
+             placeholder="Paste video, playlist or folder link…" required>
       <button type="submit" id="scanBtn">Scan link</button>
     </form>
+    <p class="muted">Folder links work too: Google Drive, Dropbox,
+       YouTube playlist, campaign clip bank. Sliver sorts everything
+       inside, you tap the video you want.</p>
     <p id="scanMsg" class="msg"></p>
+  </section>
+
+  <section id="folder" class="card hidden">
+    <h2 id="folderTitle"></h2>
+    <p id="folderMeta" class="muted"></p>
+    <input id="folderSearch" placeholder="Search inside this folder…"
+           autocomplete="off">
+    <div id="folderGroups"></div>
   </section>
 
   <section id="result" class="card hidden">

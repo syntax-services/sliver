@@ -91,18 +91,80 @@ $("#authForm").onsubmit = async (e) => {
 };
 
 /* ------------------------------------------------------------ scan */
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
+            "'": "&#39;" }[c]));
+
+async function scanUrl(url) {
+  const data = await api("/api/scan", { method: "POST",
+    body: JSON.stringify({ url }) });
+  if (data.type === "folder") { renderFolder(data); return data; }
+  state.scan = data;
+  state.ranges = []; renderRanges();
+  $("#transcriptOut").innerHTML = ""; $("#toolOut").innerHTML = "";
+  renderScan();
+  return data;
+}
+
 $("#scanForm").onsubmit = async (e) => {
   e.preventDefault();
   const btn = $("#scanBtn"); btn.disabled = true; btn.textContent = "Scanning…";
   $("#scanMsg").textContent = "";
-  try {
-    state.scan = await api("/api/scan", { method: "POST",
-      body: JSON.stringify({ url: $("#url").value.trim() }) });
-    state.ranges = []; renderRanges();
-    $("#transcriptOut").innerHTML = ""; $("#toolOut").innerHTML = "";
-    renderScan();
-  } catch (err) { $("#scanMsg").textContent = err.message; }
+  try { await scanUrl($("#url").value.trim()); }
+  catch (err) { $("#scanMsg").textContent = err.message; }
   btn.disabled = false; btn.textContent = "Scan link";
+};
+
+/* ------------------------------------------- folder links, sorted */
+const GROUP_LABEL = { video: "Videos", audio: "Audio", image: "Images",
+  document: "Documents", folder: "Folders", other: "Other files" };
+
+function renderFolder(f) {
+  state.folder = f;
+  $("#folder").classList.remove("hidden");
+  $("#folderTitle").textContent = f.title;
+  const parts = Object.entries(f.counts).filter(([, n]) => n)
+    .map(([g, n]) => `${n} ${GROUP_LABEL[g].toLowerCase()}`);
+  $("#folderMeta").textContent =
+    `${f.source} folder · ${f.total} items: ${parts.join(", ")}. ` +
+    `Tap a video or audio to scan it.`;
+  const box = $("#folderGroups");
+  box.innerHTML = Object.entries(f.groups)
+    .filter(([, items]) => items.length)
+    .map(([g, items]) => `
+      <h3 class="step-h">${GROUP_LABEL[g]} (${items.length})</h3>
+      ${items.map((it) => {
+        const meta = [it.size_label,
+          it.duration ? fmtTime(it.duration) : null].filter(Boolean).join(" · ");
+        const folder = it.path.includes("/")
+          ? `<span class="muted">${esc(it.path.split("/").slice(0, -1).join(" / "))}</span><br>` : "";
+        const action = (g === "video" || g === "audio")
+          ? `<b>Scan →</b>` : `<b>Open ↓</b>`;
+        return `<a class="dl folder-item" href="${esc(it.url)}"
+          data-type="${g}" data-url="${esc(it.url)}">
+          <span>${folder}${esc(it.name)}${meta ? `<br><span class="muted">${esc(meta)}</span>` : ""}</span>
+          ${action}</a>`;
+      }).join("")}`).join("");
+  box.querySelectorAll(".folder-item").forEach((el) => {
+    el.onclick = async (e) => {
+      if (el.dataset.type !== "video" && el.dataset.type !== "audio") {
+        el.target = "_blank"; el.rel = "noopener"; return;
+      }
+      e.preventDefault();
+      $("#scanMsg").textContent = "Scanning that one…";
+      try {
+        await scanUrl(el.dataset.url);
+        $("#scanMsg").textContent = "";
+      } catch (err) { $("#scanMsg").textContent = err.message; }
+    };
+  });
+  $("#folderSearch").value = "";
+  $("#folder").scrollIntoView({ behavior: "smooth" });
+}
+$("#folderSearch").oninput = (e) => {
+  const q = e.target.value.toLowerCase();
+  document.querySelectorAll(".folder-item").forEach((el) =>
+    el.style.display = el.textContent.toLowerCase().includes(q) ? "" : "none");
 };
 
 function renderScan() {
