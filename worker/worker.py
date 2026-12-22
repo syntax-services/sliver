@@ -15,6 +15,7 @@ whichever comes first. Metadata/queue persist in SQLite here and are
 mirrored to Supabase by the frontend when configured.
 """
 import hashlib, hmac, json, os, re, secrets, shutil, sqlite3, subprocess
+import queue as queue_mod
 import textwrap, threading, time, uuid, zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
@@ -23,17 +24,27 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
+import folders as folder_links
+
 DATA_DIR = Path(os.environ.get("SLIVER_DATA", Path(__file__).parent / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 WORKER_KEY = os.environ.get("WORKER_KEY", "dev-key-change-me")
 TTL_SECONDS = int(os.environ.get("SLIVER_TTL", 6 * 3600))          # 6h default
 MAX_DURATION = int(os.environ.get("SLIVER_MAX_DURATION", 4 * 3600))
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base.en")
+# Job queue: VPS is small (t3.small, 2 vCPU / 2 GB). One heavy job at a
+# time by default; everyone else waits in line instead of crashing it.
+CONCURRENCY = max(1, int(os.environ.get("SLIVER_CONCURRENCY", "1")))
+MAX_QUEUE = int(os.environ.get("SLIVER_MAX_QUEUE", "50"))
+MAX_PER_USER = int(os.environ.get("SLIVER_MAX_PER_USER", "3"))
+MIN_FREE_GB = float(os.environ.get("SLIVER_MIN_FREE_GB", "5"))
 DB = DATA_DIR / "sliver.db"
 
 app = FastAPI(title="Sliver worker")
 _lock = threading.Lock()
 _whisper = None
+_whisper_lock = threading.Lock()
+_job_queue = queue_mod.Queue()
 
 
 def db():
@@ -42,6 +53,9 @@ def db():
     c.execute("""CREATE TABLE IF NOT EXISTS jobs(
         id TEXT PRIMARY KEY, user_id TEXT, url TEXT, title TEXT, kind TEXT,
         status TEXT, error TEXT, created REAL, expires REAL, result TEXT)""")
+    cols = [r[1] for r in c.execute("PRAGMA table_info(jobs)")]
+    if "payload" not in cols:
+        c.execute("ALTER TABLE jobs ADD COLUMN payload TEXT")
     c.execute("""CREATE TABLE IF NOT EXISTS files(
         token TEXT PRIMARY KEY, job_id TEXT, user_id TEXT, path TEXT,
         name TEXT, size INTEGER, expires REAL, downloaded INTEGER DEFAULT 0)""")
@@ -94,7 +108,14 @@ class ScanIn(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "sliver-worker", "ttl_hours": TTL_SECONDS / 3600}
+    free_gb = shutil.disk_usage(DATA_DIR).free / 1e9
+    with db() as c:
+        counts = dict(c.execute(
+            "SELECT status, COUNT(*) FROM jobs GROUP BY status").fetchall())
+    return {"ok": True, "service": "sliver-worker",
+            "ttl_hours": TTL_SECONDS / 3600, "model": WHISPER_MODEL,
+            "workers": CONCURRENCY, "queue_depth": _job_queue.qsize(),
+            "jobs": counts, "disk_free_gb": round(free_gb, 1)}
 
 
 @app.post("/scan")
@@ -103,11 +124,35 @@ def scan(body: ScanIn, x_worker_key: str = Header(None)):
     url = body.url.strip()
     if not re.match(r"https?://", url):
         raise HTTPException(400, "Paste a full link starting with http")
+    source, kind = folder_links.detect(url)
+    # Folder / playlist links: sort everything inside, grouped by type.
+    # The user then taps one video and scans that single link as normal.
+    if kind in ("folder", "playlist"):
+        try:
+            return folder_links.list_folder(url, run)
+        except Exception as e:
+            raise HTTPException(422, f"Could not list that folder. {str(e)[:250]}")
+    if source == "dropbox" and kind == "file":
+        url = folder_links.dropbox_raw(url)
     try:
         info = ytdlp_json(url)
     except Exception as e:
+        # Unknown page that is not a single video: maybe it is a folder
+        # page full of asset links (campaign clip banks and the like).
+        if kind == "page":
+            try:
+                return folder_links.list_folder(url, run)
+            except Exception:
+                pass
         raise HTTPException(422, f"Could not read that link. {str(e)[:200]}")
     duration = info.get("duration") or 0
+    if not duration and source in ("direct", "dropbox", "drive"):
+        try:  # direct files: yt-dlp often reports no duration, probe it
+            duration = float(run(
+                ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", url], timeout=60).strip() or 0)
+        except Exception:
+            duration = 0
     if duration > MAX_DURATION:
         raise HTTPException(422, "That video is too long for Sliver (4h max).")
     formats = []
@@ -127,6 +172,7 @@ def scan(body: ScanIn, x_worker_key: str = Header(None)):
     audio = [f for f in (info.get("formats") or [])
              if f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none")]
     return {
+        "type": "video", "source": source,
         "url": url, "title": info.get("title") or "Untitled",
         "duration": duration, "thumbnail": info.get("thumbnail"),
         "uploader": info.get("uploader"), "formats": formats,
@@ -286,10 +332,15 @@ def detect_silence(wav: Path):
 
 def transcribe(wav: Path):
     global _whisper
-    if _whisper is None:
-        from faster_whisper import WhisperModel
-        _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-    segments, info = _whisper.transcribe(str(wav), vad_filter=True)
+    with _whisper_lock:  # one transcription at a time, model is shared
+        if _whisper is None:
+            from faster_whisper import WhisperModel
+            _whisper = WhisperModel(WHISPER_MODEL, device="cpu",
+                                    compute_type="int8",
+                                    cpu_threads=max(1, (os.cpu_count() or 2) - 1))
+        segments, info = _whisper.transcribe(
+            str(wav), vad_filter=True, beam_size=1)
+        segments = list(segments)
     return {"language": info.language,
             "segments": [{"start": round(s.start, 2), "end": round(s.end, 2),
                           "text": s.text.strip()} for s in segments]}
@@ -430,6 +481,18 @@ def download_segment(url, fmt, start, end, out: Path, workdir: Path):
     whole large file. Falls back to full download + ffmpeg trim."""
     sel = (f"{fmt}+bestaudio/bv*[height<=720]+ba/b[height<=720]/b" if fmt
            else "bv*[height<=720]+ba/b[height<=720]/b")
+    last = None
+    for attempt in range(2):  # flaky networks: one clean retry
+        try:
+            return _download_segment_once(url, sel, start, end, out, workdir)
+        except Exception as e:
+            last = e
+            out.unlink(missing_ok=True)
+    raise last
+
+
+def _download_segment_once(url, sel, start, end, out, workdir):
+    fmt = None
     try:
         run(["yt-dlp", "--no-playlist", "--no-warnings", "-f", sel,
              "--download-sections", f"*{start}-{end}",
@@ -452,17 +515,75 @@ def download_segment(url, fmt, start, end, out: Path, workdir: Path):
         return out
 
 
+def _queue_worker():
+    while True:
+        job_id, body = _job_queue.get()
+        try:
+            do_job(job_id, body)
+        except Exception:
+            pass  # do_job records its own failure in the DB
+        finally:
+            _job_queue.task_done()
+
+
+def _recover_jobs():
+    """After a restart, queued/working jobs go back in line (payload
+    is stored), instead of sitting stuck at 'working' forever."""
+    with _lock, db() as c:
+        rows = c.execute(
+            "SELECT id, payload FROM jobs WHERE status IN ('queued','working')"
+            " AND payload IS NOT NULL ORDER BY created").fetchall()
+        c.execute("UPDATE jobs SET status='queued' WHERE status='working'")
+    for r in rows:
+        _job_queue.put((r["id"], JobIn(**json.loads(r["payload"]))))
+
+
+for _ in range(CONCURRENCY):
+    threading.Thread(target=_queue_worker, daemon=True).start()
+_recover_jobs()
+
+
+def queue_position(job_id):
+    with db() as c:
+        row = c.execute("SELECT created, status FROM jobs WHERE id=?",
+                        (job_id,)).fetchone()
+        if not row or row["status"] != "queued":
+            return 0
+        ahead = c.execute(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','working')"
+            " AND created < ?", (row["created"],)).fetchone()[0]
+    return ahead + 1
+
+
 @app.post("/jobs")
 def create_job(body: JobIn, x_worker_key: str = Header(None)):
     check_key(x_worker_key)
+    if shutil.disk_usage(DATA_DIR).free / 1e9 < MIN_FREE_GB:
+        raise HTTPException(507, "Sliver storage is full right now. "
+                                 "Try again in a few hours.")
+    with _lock, db() as c:
+        mine = c.execute(
+            "SELECT COUNT(*) FROM jobs WHERE user_id=? AND"
+            " status IN ('queued','working')", (body.user_id,)).fetchone()[0]
+        total = c.execute(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','working')"
+        ).fetchone()[0]
+    if mine >= MAX_PER_USER:
+        raise HTTPException(429, f"You already have {MAX_PER_USER} jobs "
+                                 "in line. Wait for one to finish.")
+    if total >= MAX_QUEUE:
+        raise HTTPException(429, "Sliver queue is full right now. "
+                                 "Try again in a few minutes.")
     job_id = uuid.uuid4().hex[:16]
     now = time.time()
     with _lock, db() as c:
-        c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                   (job_id, body.user_id, body.url, None, body.kind, "queued",
-                   None, now, now + TTL_SECONDS, None))
-    threading.Thread(target=do_job, args=(job_id, body), daemon=True).start()
-    return {"job_id": job_id, "status": "queued"}
+                   None, now, now + TTL_SECONDS, None,
+                   body.model_dump_json()))
+    _job_queue.put((job_id, body))
+    return {"job_id": job_id, "status": "queued",
+            "position": queue_position(job_id)}
 
 
 @app.get("/jobs/{job_id}")
@@ -473,7 +594,9 @@ def get_job(job_id: str, x_worker_key: str = Header(None)):
     if not row:
         raise HTTPException(404, "job not found (it may have expired)")
     out = dict(row)
+    out.pop("payload", None)
     out["result"] = json.loads(out["result"]) if out["result"] else None
+    out["position"] = queue_position(job_id)
     return out
 
 
@@ -488,6 +611,7 @@ def user_jobs(user_id: str, x_worker_key: str = Header(None)):
     jobs = []
     for r in rows:
         j = dict(r)
+        j.pop("payload", None)
         j["result"] = json.loads(j["result"]) if j["result"] else None
         jobs.append(j)
     return {"jobs": jobs}
