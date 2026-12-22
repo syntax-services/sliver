@@ -9,6 +9,22 @@ const guestId = () => {
   return id;
 };
 const userId = () => state.user?.id || guestId();
+const queueKey = () => "sliver_queue_" + userId();
+function localQueue(){ try{return JSON.parse(localStorage.getItem(queueKey())||"[]")}catch{return[]} }
+function saveLocalJob(job){
+  if(!job) return;
+  const q=localQueue().filter(j=>j.id!==job.id);
+  q.unshift({id:job.id,kind:job.kind,status:job.status,created:job.created||Math.floor(Date.now()/1000),error:job.error||null,
+    title:state.scan?.title||job.title||"",result:job.result?{transcript_text:job.result.transcript_text||null,
+    files:(job.result.files||[]).map(f=>({name:f.name,size_label:f.size_label,content:f.content||null,download:f.download||null}))}:null});
+  try{localStorage.setItem(queueKey(),JSON.stringify(q.slice(0,20)))}catch{}
+}
+function downloadContent(name,content){
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([content],{type:"text/plain;charset=utf-8"}));
+  a.download=name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+}
 const fmtTime = (s) => {
   s = Math.max(0, Math.round(s));
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
@@ -62,7 +78,7 @@ $("#authBtn").onclick = async () => {
   if (state.user) { await state.supabase.auth.signOut(); return; }
   if (!state.supabase) {
     $("#authMsg").textContent =
-      "Accounts switch on once Supabase is connected. Guest queue works now.";
+      "Sign-in is being switched on. Your queue on this phone works now.";
   }
   $("#authModal").classList.remove("hidden");
 };
@@ -70,7 +86,7 @@ $("#authClose").onclick = () => $("#authModal").classList.add("hidden");
 $("#googleBtn").onclick = async () => {
   if (!state.supabase) {
     $("#authMsg").textContent =
-      "Google sign-in switches on once Supabase is connected. Guest queue works now.";
+      "Google sign-in is being switched on. Your queue on this phone works now.";
     return;
   }
   const { error } = await state.supabase.auth.signInWithOAuth({
@@ -81,7 +97,7 @@ $("#googleBtn").onclick = async () => {
 };
 $("#authForm").onsubmit = async (e) => {
   e.preventDefault();
-  if (!state.supabase) return;
+  if (!state.supabase) { $("#authMsg").textContent="Email sign-in is being switched on. Your queue on this phone works now."; return; }
   const { error } = await state.supabase.auth.signInWithOtp({
     email: $("#email").value,
     options: { emailRedirectTo: location.origin },
@@ -174,7 +190,7 @@ function renderScan() {
   $("#thumb").style.display = s.thumbnail ? "" : "none";
   $("#title").textContent = s.title;
   $("#meta").textContent =
-    `${fmtTime(s.duration)} long${s.uploader ? " · " + s.uploader : ""}`;
+    `${s.duration?fmtTime(s.duration)+" long":"Duration unknown"}${s.uploader ? " · " + s.uploader : ""}`;
   const q = $("#qualities"); q.innerHTML = "";
   const usable = s.formats.filter((f) => f.height <= 1080);
   const def = usable.find((f) => f.height === 480) || usable[0];
@@ -195,13 +211,18 @@ async function startJob(kind, extra = {}) {
     user_id: userId(), url: state.scan.url, kind,
     format_id: state.formatId,
     title: state.scan.title, duration: state.scan.duration, ...extra }) });
+  if (job.status === "failed") throw new Error(job.error || "That failed, try again.");
+  if (job.job) saveLocalJob(job.job);
   loadQueue();
   return job;
 }
-async function pollJob(jobId, onDone, outEl) {
+async function pollJob(jobId, onDone, outEl, inlineJob) {
+  if (inlineJob) { saveLocalJob(inlineJob); loadQueue(); onDone(inlineJob); return inlineJob; }
   for (let i = 0; i < 200; i++) {
     await new Promise((r) => setTimeout(r, 3000));
-    const job = await api(`/api/jobs/${jobId}`).catch(() => null);
+    let job;
+    try { job = await api(`/api/jobs/${jobId}`); }
+    catch (e) { outEl.innerHTML = `<p class="msg">${e.message}</p>`; return null; }
     if (!job || job.status === "queued" || job.status === "working") continue;
     loadQueue();
     if (job.status === "failed") {
@@ -222,8 +243,8 @@ $("#transcriptBtn").onclick = async () => {
   $("#transcriptOut").innerHTML =
     `<p class="muted">Working… long videos take a few minutes. You can leave, it waits in your queue.</p>`;
   try {
-    const { job_id } = await startJob("transcript");
-    await pollJob(job_id, (job) => renderTranscript(job), $("#transcriptOut"));
+    const started = await startJob("transcript");
+    await pollJob(started.job_id, (job) => renderTranscript(job), $("#transcriptOut"), started.job);
   } catch (err) {
     $("#transcriptOut").innerHTML = `<p class="msg">${err.message}</p>`;
   }
@@ -239,7 +260,9 @@ function renderTranscript(job) {
   const files = job.result.files || [];
   const byExt = (ext) => files.find((f) => f.name.endsWith(ext));
   const dl = (f, label) => f
-    ? `<a class="dl" href="/api${f.download}"><span>${label} · ${f.size_label}</span><b>Download ↓</b></a>` : "";
+    ? (f.content != null
+      ? `<a class="dl" href="#" data-dl="${f.name}"><span>${label} · ${f.size_label}</span><b>Download ↓</b></a>`
+      : `<a class="dl" href="/api${f.download}"><span>${label} · ${f.size_label}</span><b>Download ↓</b></a>`) : "";
   $("#transcriptOut").innerHTML = `
     <button id="copyTranscript" class="big">Copy whole transcript</button>
     <p class="muted">Paste it into any AI and ask for the best clips with
@@ -253,6 +276,8 @@ function renderTranscript(job) {
     <p class="muted">Tap a line to put its time in the Start box below.</p>
     <div id="segs">${t.segments.map((s) =>
       `<div class="seg" data-start="${s.start}"><b>${fmtTime(s.start)}</b> ${s.text}</div>`).join("")}</div>`;
+  document.querySelectorAll("[data-dl]").forEach(a=>a.onclick=(e)=>{e.preventDefault();
+    const f=files.find(x=>x.name===a.dataset.dl); if(f) downloadContent(f.name,f.content||"");});
   $("#copyTranscript").onclick = async () => {
     const text = job.result.transcript_text ||
       t.segments.map((s) => `[${fmtTime(s.start)}] ${s.text}`).join("\n");
@@ -341,12 +366,12 @@ document.querySelector(".tools").onclick = async (e) => {
   b.disabled = true;
   $("#toolOut").innerHTML = `<p class="muted">Working…</p>`;
   try {
-    const { job_id } = await startJob(kind, extra);
+    const started = await startJob(kind, extra); const job_id = started.job_id;
     await pollJob(job_id, (job) => {
       if (kind === "silence") renderSilence(job.result.silences);
       else $("#toolOut").innerHTML =
         `<p class="muted">Done — download it from your queue below.</p>`;
-    }, $("#toolOut"));
+    }, $("#toolOut"), started.job);
   } catch (err) { $("#toolOut").innerHTML = `<p class="msg">${err.message}</p>`; }
   b.disabled = false;
 };
@@ -360,24 +385,28 @@ function renderSilence(silences) {
 
 /* ------------------------------------------------------------ queue */
 async function loadQueue() {
-  try {
-    const { jobs } = await api(`/api/users/${encodeURIComponent(userId())}/jobs`);
-    const box = $("#queue");
-    if (!jobs.length) { box.innerHTML = "<p class='muted'>Nothing yet. Scan a link above.</p>"; return; }
-    box.innerHTML = jobs.map((j) => `
-      <div class="job">
-        <span class="badge ${j.status}">${j.status}</span>
-        <b>${{ segment: "Segment", audio: "Audio", frame: "Frame",
-               silence: "Dead space", transcript: "Transcript" }[j.kind] || j.kind}</b>
-        <span class="muted">${new Date(j.created * 1000).toLocaleTimeString()}</span>
-        ${j.error ? `<p class="msg">${j.error}</p>` : ""}
-        ${(j.result?.files || []).map((f) => `
-          <a class="dl" href="/api${f.download}">
-            <span>${f.name} · ${f.size_label}</span><b>Download ↓</b></a>`).join("")}
-      </div>`).join("");
-    if (jobs.some((j) => j.status === "queued" || j.status === "working"))
-      setTimeout(loadQueue, 4000);
-  } catch { /* worker offline: keep last view */ }
+  let serverJobs=[];
+  try { serverJobs=(await api(`/api/users/${encodeURIComponent(userId())}/jobs`)).jobs||[]; } catch {}
+  const seen=new Set(serverJobs.map(j=>j.id));
+  const jobs=[...serverJobs,...localQueue().filter(j=>!seen.has(j.id))];
+  const box=$("#queue");
+  if(!jobs.length){box.innerHTML="<p class='muted'>Nothing yet. Scan a link above.</p>";return;}
+  box.innerHTML=jobs.map(j=>`
+    <div class="job">
+      <span class="badge ${j.status}">${j.status}</span>
+      <b>${{segment:"Segment",audio:"Audio",frame:"Frame",silence:"Dead space",transcript:"Transcript"}[j.kind]||j.kind}</b>
+      ${j.title?`<span>${esc(j.title)}</span>`:""}
+      <span class="muted">${new Date((j.created||0)*1000).toLocaleTimeString()}</span>
+      ${j.error?`<p class="msg">${esc(j.error)}</p>`:""}
+      ${(j.result?.files||[]).map(f=>f.content!=null
+        ?`<a class="dl" href="#" data-qdl="${j.id}:${f.name}"><span>${f.name} · ${f.size_label||""}</span><b>Download ↓</b></a>`
+        :`<a class="dl" href="/api${f.download}"><span>${f.name} · ${f.size_label||""}</span><b>Download ↓</b></a>`).join("")}
+    </div>`).join("");
+  box.querySelectorAll("[data-qdl]").forEach(a=>a.onclick=(e)=>{e.preventDefault();
+    const [jid,name]=a.dataset.qdl.split(/:(.+)/);
+    const f=jobs.find(j=>j.id===jid)?.result?.files?.find(x=>x.name===name);
+    if(f)downloadContent(f.name,f.content||"");});
+  if(jobs.some(j=>j.status==="queued"||j.status==="working"))setTimeout(loadQueue,4000);
 }
 $("#refreshBtn").onclick = loadQueue;
 
