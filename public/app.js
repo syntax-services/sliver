@@ -222,7 +222,7 @@ async function pollJob(jobId, onDone, outEl, inlineJob) {
     await new Promise((r) => setTimeout(r, 3000));
     let job;
     try { job = await api(`/api/jobs/${jobId}`); }
-    catch (e) { outEl.innerHTML = `<p class="msg">${e.message}</p>`; return null; }
+    catch (e) { if(i<10) continue; outEl.innerHTML = `<p class="msg">${e.message}</p>`; return null; }
     if (!job || job.status === "queued" || job.status === "working") continue;
     loadQueue();
     if (job.status === "failed") {
@@ -349,10 +349,10 @@ $("#segmentBtn").onclick = async () => {
   const btn = $("#segmentBtn");
   btn.disabled = true; btn.textContent = "Grabbing your segment…";
   try {
-    await startJob("segment", { ranges });
-    state.ranges = []; $("#rangeStart").value = ""; $("#rangeEnd").value = "";
-    renderRanges();
+    const started = await startJob("segment", { ranges });
     document.querySelector("#queue").scrollIntoView({ behavior: "smooth" });
+    const done = await pollJob(started.job_id, () => loadQueue(), $("#rangeMsg"), started.job);
+    if (done) { state.ranges = []; $("#rangeStart").value = ""; $("#rangeEnd").value = ""; }
   } catch (e) { $("#rangeMsg").textContent = e.message; }
   btn.disabled = false; renderRanges();
 };
