@@ -32,11 +32,60 @@ else {
   Set-Content $KeyFile $Key }
 
 # Public HTTPS name from the VPS public IP, free, no domain to buy.
-$IP = (Invoke-RestMethod https://api.ipify.org).Trim()
-$Domain = ($IP -replace '\.','-') + ".sslip.io"
+# NEVER use an external "what is my IP" service here: Proton VPN runs on
+# this VPS, so ipify etc. return the Proton exit IP, not the AWS IP, and
+# Caddy then gets a domain nobody can reach. Ask AWS metadata instead
+# (169.254.169.254 is link-local, it does not go through the VPN).
+function Get-AwsPublicIp {
+  try {
+    $token = Invoke-RestMethod -Method Put -TimeoutSec 3 `
+      -Headers @{"X-aws-ec2-metadata-token-ttl-seconds"="60"} `
+      -Uri "http://169.254.169.254/latest/api/token"
+    return (Invoke-RestMethod -TimeoutSec 3 `
+      -Headers @{"X-aws-ec2-metadata-token"=$token} `
+      -Uri "http://169.254.169.254/latest/meta-data/public-ipv4").Trim()
+  } catch {
+    try {
+      return (Invoke-RestMethod -TimeoutSec 3 `
+        -Uri "http://169.254.169.254/latest/meta-data/public-ipv4").Trim()
+    } catch { return $null }
+  }
+}
+# Keep an already-correct Caddyfile domain if metadata is unreachable.
+$ExistingDomain = $null; $ExistingPort = $null
+if (Test-Path "$Root\Caddyfile") {
+  $old = Get-Content "$Root\Caddyfile" -Raw
+  if ($old -match '([0-9]+-[0-9]+-[0-9]+-[0-9]+\.sslip\.io)') { $ExistingDomain = $Matches[1] }
+  if ($old -match 'reverse_proxy\s+127\.0\.0\.1:([0-9]+)') { $ExistingPort = [int]$Matches[1] }
+}
+$IP = Get-AwsPublicIp
+if ($IP -match '^\d+\.\d+\.\d+\.\d+$') {
+  $Domain = ($IP -replace '\.','-') + ".sslip.io"
+} elseif ($ExistingDomain) {
+  Write-Host "AWS metadata unreachable, keeping existing Caddy domain $ExistingDomain"
+  $Domain = $ExistingDomain
+} else {
+  throw "Could not get the AWS public IP from metadata and no existing Caddyfile domain to keep. Not guessing through the VPN."
+}
+# Port: 8787 unless another app holds it (Cutty's clip_vault_server does
+# on this VPS), then 8788. Keep an existing non-8787 choice on re-runs.
+function Test-PortFreeForSliver([int]$Port) {
+  $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+  if (-not $conn) { return $true }
+  $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($conn.OwningProcess)" `
+    -ErrorAction SilentlyContinue
+  return ($proc -and $proc.CommandLine -match 'sliver|worker\.py')
+}
+$WorkerPort = 8787
+if ($ExistingPort -and $ExistingPort -ne 8787) { $WorkerPort = $ExistingPort }
+while (-not (Test-PortFreeForSliver $WorkerPort)) {
+  Write-Host "Port $WorkerPort is held by another app, trying $($WorkerPort + 1)"
+  $WorkerPort++
+}
 @"
 $Domain {
-    reverse_proxy 127.0.0.1:8787
+    reverse_proxy 127.0.0.1:$WorkerPort
 }
 "@ | Set-Content "$Root\Caddyfile"
 
@@ -47,7 +96,7 @@ foreach ($p in 80,443) {
       -Protocol TCP -LocalPort $p -Action Allow | Out-Null } }
 
 Write-Host "== Auto-start on boot (Scheduled Tasks, restart on crash) =="
-$WorkerCmd = "`$env:WORKER_KEY='$Key'; `$env:SLIVER_DATA='$Root\data'; " +
+$WorkerCmd = "`$env:WORKER_KEY='$Key'; `$env:SLIVER_DATA='$Root\data'; `$env:PORT='$WorkerPort'; " +
   "`$env:WHISPER_MODEL='base.en'; `$env:SLIVER_CONCURRENCY='1'; " +
   "Set-Location '$Root\worker'; & '$Root\.venv\Scripts\python.exe' worker.py"
 foreach ($t in @(@{Name="SliverWorker"; Cmd=$WorkerCmd},
@@ -59,11 +108,14 @@ foreach ($t in @(@{Name="SliverWorker"; Cmd=$WorkerCmd},
     -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit 0
   Register-ScheduledTask -TaskName $t.Name -Action $action -Trigger $trigger `
     -Settings $set -User "SYSTEM" -RunLevel Highest -Force | Out-Null
+  # Re-runs must actually restart, so a fixed Caddyfile/port takes effect.
+  Stop-ScheduledTask -TaskName $t.Name -ErrorAction SilentlyContinue
+  Start-Sleep 2
   Start-ScheduledTask -TaskName $t.Name }
 
 Start-Sleep 8
 Write-Host "`n== Local health =="
-try { Invoke-RestMethod http://127.0.0.1:8787/health | ConvertTo-Json } catch {
+try { Invoke-RestMethod http://127.0.0.1:$WorkerPort/health | ConvertTo-Json } catch {
   Write-Host "Worker not up yet, give it a minute, then open https://$Domain/health" }
 
 Write-Host "`n=================================================="
