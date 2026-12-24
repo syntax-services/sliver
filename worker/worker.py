@@ -76,12 +76,33 @@ if os.environ.get("SLIVER_INSECURE_TLS") == "1":
     YTDLP_ARGS.append("--no-check-certificates")
 
 
+BOT_BLOCK = ("sign in to confirm", "not a bot", "confirm you are not a bot",
+             "login required", "requires authentication")
+
+def is_bot_block(msg):
+    m = str(msg).lower()
+    return any(x in m for x in BOT_BLOCK)
+
 def run(cmd, timeout=1800):
     if cmd[0] == "yt-dlp":
-        cmd = [YTDLP] + YTDLP_ARGS + cmd[1:]
+        # Optional: owner's own cookies file placed on the VPS by hand
+        # (SLIVER_YT_COOKIES=C:\\sliver\\yt-cookies.txt). Never collected
+        # in chat, never another person's account.
+        extra = []
+        cookies = os.environ.get("SLIVER_YT_COOKIES", "")
+        if cookies and Path(cookies).exists():
+            extra += ["--cookies", cookies]
+        cmd = [YTDLP] + YTDLP_ARGS + extra + ["--sleep-requests", "1"] + cmd[1:]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
-        raise RuntimeError((p.stderr or p.stdout)[-800:])
+        err = (p.stderr or p.stdout)[-800:]
+        if is_bot_block(err):
+            raise RuntimeError(
+                "YouTube is bot-checking this server for that video, so "
+                "Sliver cannot download it from here. Transcript still "
+                "works from captions. For a segment, upload the file or "
+                "paste a direct/Drive/Dropbox link instead.")
+        raise RuntimeError(err)
     return p.stdout
 
 
@@ -488,6 +509,8 @@ def download_segment(url, fmt, start, end, out: Path, workdir: Path):
         except Exception as e:
             last = e
             out.unlink(missing_ok=True)
+            if is_bot_block(e):
+                break  # retrying a bot check only makes it worse
     raise last
 
 
@@ -505,7 +528,9 @@ def _download_segment_once(url, sel, start, end, out, workdir):
         if out.exists() and out.stat().st_size > 0:
             return out
         raise RuntimeError("segment download produced no file")
-    except Exception:
+    except Exception as e:
+        if is_bot_block(e):
+            raise
         src = workdir / "source.mp4"
         download_source(url, fmt, src)
         run(["ffmpeg", "-y", "-ss", str(start), "-to", str(end),

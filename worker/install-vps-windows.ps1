@@ -22,7 +22,7 @@ Write-Host "== Python environment =="
 if (-not (Test-Path "$Root\.venv\Scripts\python.exe")) {
   python -m venv "$Root\.venv" }
 & "$Root\.venv\Scripts\pip.exe" install -U pip
-& "$Root\.venv\Scripts\pip.exe" install -r "$Root\worker\requirements.txt"
+& "$Root\.venv\Scripts\pip.exe" install -U -r "$Root\worker\requirements.txt"
 
 # Worker key: keep the same one across re-runs so Vercel never breaks.
 $KeyFile = "$Root\data\worker-key.txt"

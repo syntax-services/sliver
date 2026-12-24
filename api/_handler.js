@@ -110,6 +110,12 @@ export default async function handler(req,res){
     if(parts[0]==="users")return res.json({jobs:[]});
     return res.status(503).json({error:"Worker host is being connected. Scan and YouTube transcript work now."});
   }
+  // Transcript: public captions first. This avoids a media download
+  // (and YouTube datacenter bot checks on the worker) entirely. Only
+  // videos with no captions fall through to worker Whisper below.
+  if(req.method==="POST"&&parts.join("/")==="jobs"&&req.body?.kind==="transcript"&&ytId(req.body?.url||"")){
+    try{return res.json(await fallbackJob(req.body||{}))}catch(e){/* no captions: worker Whisper */}
+  }
   // YouTube scan is fast serverless; worker yt-dlp scan can exceed the
   // 60s function limit on the small VPS. Worker still does jobs/segments
   // and every non-YouTube or folder link.
