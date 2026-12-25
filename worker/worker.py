@@ -14,7 +14,7 @@ download tokens. Files auto-delete: after download, or when TTL expires,
 whichever comes first. Metadata/queue persist in SQLite here and are
 mirrored to Supabase by the frontend when configured.
 """
-import hashlib, hmac, json, os, re, secrets, shutil, sqlite3, subprocess
+import gc, hashlib, hmac, json, os, re, secrets, shutil, sqlite3, subprocess
 import queue as queue_mod
 import textwrap, threading, time, uuid, zipfile
 from pathlib import Path
@@ -31,7 +31,14 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 WORKER_KEY = os.environ.get("WORKER_KEY", "dev-key-change-me")
 TTL_SECONDS = int(os.environ.get("SLIVER_TTL", 6 * 3600))          # 6h default
 MAX_DURATION = int(os.environ.get("SLIVER_MAX_DURATION", 4 * 3600))
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base.en")
+# Multilingual base, not base.en: students paste Chinese/Korean drama
+# links too, and an English-only model turns those into garbage.
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")
+# Transcribe in short chunks. Feeding a whole 45-minute episode to
+# faster-whisper with VAD on made ONNX Runtime die with
+# "Pow node ... bad allocation" on the 2 GB VPS (Dec 25, student link).
+WHISPER_CHUNK_SECONDS = max(60, int(os.environ.get("SLIVER_WHISPER_CHUNK", "300")))
+WHISPER_THREADS = max(1, int(os.environ.get("SLIVER_WHISPER_THREADS", "1")))
 # Job queue: VPS is small (t3.small, 2 vCPU / 2 GB). One heavy job at a
 # time by default; everyone else waits in line instead of crashing it.
 CONCURRENCY = max(1, int(os.environ.get("SLIVER_CONCURRENCY", "1")))
@@ -136,6 +143,7 @@ def health():
     return {"ok": True, "service": "sliver-worker",
             "ttl_hours": TTL_SECONDS / 3600, "model": WHISPER_MODEL,
             "workers": CONCURRENCY, "queue_depth": _job_queue.qsize(),
+            "whisper_chunk_seconds": WHISPER_CHUNK_SECONDS, "vad": "per-chunk",
             "jobs": counts, "disk_free_gb": round(free_gb, 1)}
 
 
@@ -326,7 +334,7 @@ def do_job(job_id, body: JobIn):
             raise RuntimeError(f"Unknown job kind: {body.kind}")
         status, error = "done", None
     except Exception as e:
-        status, error = "failed", str(e)[:500]
+        status, error = "failed", plain_error(e)
         shutil.rmtree(d, ignore_errors=True)
     with _lock, db() as c:
         c.execute("UPDATE jobs SET status=?, error=?, result=? WHERE id=?",
@@ -351,20 +359,87 @@ def detect_silence(wav: Path):
     return silences
 
 
+def plain_error(e):
+    """Students never see raw yt-dlp / ONNX dumps."""
+    m = str(e)
+    low = m.lower()
+    if "video is unavailable" in low or "private video" in low:
+        return ("That video is unavailable from Sliver's server. It may "
+                "be private, removed, or blocked in the server's country "
+                "even though it plays on your phone. Try another link, "
+                "or upload the file / paste a Drive or Dropbox link.")
+    if "bad allocation" in low or "onnxruntime" in low or "out of memory" in low:
+        return ("Sliver ran out of memory on that long video. It now "
+                "transcribes in small pieces, so please try again. If "
+                "it still fails, send a shorter link or the audio file.")
+    if is_bot_block(m):
+        return m[:500]
+    return m[:500]
+
+
 def transcribe(wav: Path):
+    """Chunked transcription: 5-minute pieces, no ONNX VAD.
+
+    vad_filter=True loads Silero VAD through ONNX Runtime over the
+    whole file; on a 45-minute episode that allocated until it died
+    (Pow node bad allocation) on the 2 GB VPS. Chunking also caps
+    faster-whisper's own audio/mel buffers. Timestamps are offset
+    back to the full video. One chunk in memory at a time."""
     global _whisper
+    try:
+        duration = probe_duration(wav)
+    except Exception:
+        duration = 0
+    chunk = WHISPER_CHUNK_SECONDS
+    starts = [0.0]
+    if duration > chunk:
+        starts = [float(t) for t in range(0, int(duration), chunk)]
+    out_segments, language = [], None
     with _whisper_lock:  # one transcription at a time, model is shared
         if _whisper is None:
             from faster_whisper import WhisperModel
             _whisper = WhisperModel(WHISPER_MODEL, device="cpu",
                                     compute_type="int8",
-                                    cpu_threads=max(1, (os.cpu_count() or 2) - 1))
-        segments, info = _whisper.transcribe(
-            str(wav), vad_filter=True, beam_size=1)
-        segments = list(segments)
-    return {"language": info.language,
-            "segments": [{"start": round(s.start, 2), "end": round(s.end, 2),
-                          "text": s.text.strip()} for s in segments]}
+                                    cpu_threads=WHISPER_THREADS,
+                                    num_workers=1)
+        for i, start in enumerate(starts):
+            piece = wav
+            if len(starts) > 1:
+                piece = wav.parent / f"chunk_{i:03d}.wav"
+                run(["ffmpeg", "-y", "-ss", str(start), "-t", str(chunk),
+                     "-i", str(wav), "-vn", "-ar", "16000", "-ac", "1",
+                     str(piece)], timeout=300)
+            try:
+                # VAD per 5-minute chunk only: bounded ONNX allocation,
+                # still filters silence/music. If memory is still too
+                # tight on the small VPS, retry that chunk without VAD
+                # instead of failing the whole job.
+                try:
+                    segments, info = _whisper.transcribe(
+                        str(piece), vad_filter=True, beam_size=1,
+                        temperature=0.0, condition_on_previous_text=False)
+                    segments = list(segments)
+                except Exception as e:
+                    if "bad allocation" not in str(e).lower() and \
+                            "onnx" not in str(e).lower():
+                        raise
+                    gc.collect()
+                    segments, info = _whisper.transcribe(
+                        str(piece), vad_filter=False, beam_size=1,
+                        temperature=0.0, condition_on_previous_text=False)
+                    segments = list(segments)
+                language = language or info.language
+                for s in segments:
+                    text = s.text.strip()
+                    if text:
+                        out_segments.append({
+                            "start": round(start + s.start, 2),
+                            "end": round(start + s.end, 2), "text": text})
+            finally:
+                if piece != wav:
+                    piece.unlink(missing_ok=True)
+                gc.collect()
+    return {"language": language or "unknown", "segments": out_segments}
 
 
 def to_srt(transcript):

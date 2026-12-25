@@ -97,7 +97,7 @@ foreach ($p in 80,443) {
 
 Write-Host "== Auto-start on boot (Scheduled Tasks, restart on crash) =="
 $WorkerCmd = "`$env:WORKER_KEY='$Key'; `$env:SLIVER_DATA='$Root\data'; `$env:PORT='$WorkerPort'; " +
-  "`$env:WHISPER_MODEL='base.en'; `$env:SLIVER_CONCURRENCY='1'; " +
+  "`$env:WHISPER_MODEL='base'; `$env:SLIVER_CONCURRENCY='1'; `$env:SLIVER_WHISPER_CHUNK='300'; `$env:SLIVER_WHISPER_THREADS='1'; " +
   "Set-Location '$Root\worker'; & '$Root\.venv\Scripts\python.exe' worker.py"
 foreach ($t in @(@{Name="SliverWorker"; Cmd=$WorkerCmd},
                  @{Name="SliverCaddy";  Cmd="caddy run --config $Root\Caddyfile"})) {

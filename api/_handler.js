@@ -71,7 +71,13 @@ async function captions(id){
   }
   if(!tracks.length)throw new Error("No captions found for that video from here. Try another link, or the worker Whisper transcript once the worker host is connected.");
   const tr=tracks.find(t=>t.languageCode?.startsWith("en"))||tracks[0];
-  const xml=await getText(tr.baseUrl.replace(/\\u0026/g,"&"));
+  let capUrl=tr.baseUrl.replace(/\\u0026/g,"&");
+  // Chinese/Korean drama links often carry only native subtitles.
+  // YouTube can serve those same public captions translated to
+  // English (tlang), which beats a 45-minute Whisper run on the VPS.
+  const langs=p?.captions?.playerCaptionsTracklistRenderer?.translationLanguages||[];
+  if(!tr.languageCode?.startsWith("en")&&langs.some(l=>l.languageCode==="en"))capUrl+=(capUrl.includes("?")?"&":"?")+"tlang=en";
+  const xml=await getText(capUrl);
   const segs=parseCaptionXml(xml);
   if(!segs.length)throw new Error("Captions were empty for that video.");
   return {language:tr.languageCode,segments:segs};
@@ -94,7 +100,10 @@ export default async function handler(req,res){
   const path=new URL(req.url,"http://x").pathname.replace(/^\/api\/?/,"");
   const parts=path.split("/").filter(Boolean);
   if(parts.join("/")==="config")return res.json({supabaseUrl:process.env.NEXT_PUBLIC_SUPABASE_URL||null,supabaseAnonKey:process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY||null,authConfigured:!!(process.env.NEXT_PUBLIC_SUPABASE_URL&&process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY),workerConnected:!!process.env.WORKER_URL,workerMode:process.env.WORKER_URL?"host":"serverless"});
-  if(parts.join("/")==="health")return res.json({ok:true,mode:process.env.WORKER_URL?"host":"serverless",authConfigured:!!process.env.NEXT_PUBLIC_SUPABASE_URL});
+  if(parts.join("/")==="health"){
+    let workerHealth=null;
+    if(process.env.WORKER_URL){try{const r=await fetch(process.env.WORKER_URL.replace(/\/$/,"")+"/health",{signal:AbortSignal.timeout(8000)});if(r.ok)workerHealth=await r.json()}catch{}}
+    return res.json({ok:true,mode:process.env.WORKER_URL?"host":"serverless",authConfigured:!!process.env.NEXT_PUBLIC_SUPABASE_URL,worker:workerHealth});}
   const worker=process.env.WORKER_URL;
   if(!worker){
     if(req.method==="POST"&&parts.join("/")==="jobs"){
@@ -122,16 +131,24 @@ export default async function handler(req,res){
   if(req.method==="POST"&&parts.join("/")==="scan"){
     const scanUrl=String(req.body?.url||"").trim();
     if(ytId(scanUrl)||ytList(scanUrl)){
-      try{return res.json(await fallbackScan(scanUrl))}catch(e){/* fall through to worker */}
+      try{const out=await fallbackScan(scanUrl);
+        // Untitled + duration 0 means YouTube refused the server
+        // (region/private/removed). Do not fake a working scan with
+        // made-up formats; let the worker try, then say so plainly.
+        if(out.type!=="video"||(out.title&&out.title!=="Untitled")||out.duration)return res.json(out);
+      }catch(e){/* fall through to worker */}
     }
   }
   const url=`${worker.replace(/\/$/,"")}/${parts.join("/")}`;
   const init={method:req.method,headers:{"x-worker-key":process.env.WORKER_KEY||""}};
   if(req.method!=="GET"){init.headers["Content-Type"]="application/json";init.body=JSON.stringify(req.body||{})}
   try{
-    const r=await fetch(url,{...init,signal:AbortSignal.timeout(25000)});
+    const r=await fetch(url,{...init,signal:AbortSignal.timeout(parts[0]==="scan"?50000:25000)});
     const type=r.headers.get("content-type")||"";
-    if(type.includes("application/json"))return res.status(r.status).json(await r.json());
+    if(type.includes("application/json")){const data=await r.json();
+      if(!r.ok&&parts[0]==="scan"&&/unavailable|private/i.test(data.detail||data.error||""))
+        return res.status(422).json({error:"That video is unavailable from Sliver's server. It may be private, removed, or blocked in the server's country even though it plays on your phone. Try another link, or paste a Drive or Dropbox link."});
+      return res.status(r.status).json(data);}
     const buf=Buffer.from(await r.arrayBuffer());
     res.setHeader("Content-Type","application/octet-stream");
     const disp=r.headers.get("content-disposition");if(disp)res.setHeader("Content-Disposition",disp);
